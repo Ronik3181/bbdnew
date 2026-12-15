@@ -1,0 +1,1878 @@
+-- Ronik Hub: modified Nebula-style UI, embedded directly below.
+-- Copy this ENTIRE file into the executor and execute it.
+-- This does not fetch the original Ronik script URL.
+assert(loadstring([====[
+--[[
+	ronik hub  -  bite by daylight
+	stamina, esp, world markers, movement
+	reference: coolbacon109/byd_obsidian.lua
+
+	world  generator markers, exit gate markers, fullbright, killer alert
+	move   infinite stamina, anti stun, no clip, speed boost
+
+	ui     Nebula-style Obsidian window, default theme, paired groupboxes
+	pages  home | visuals | world | movement | credits | settings
+
+	RightShift  hide ui
+	X           unload (restores hooks, lighting, noclip)
+]]
+
+if type(getgenv) ~= "function" then
+	getgenv = function()
+		return _G
+	end
+end
+
+local BUILD = "1.5"
+local bootGui, bootLabel
+local function boot(stage)
+	print(("[ronik] %s  %s"):format(BUILD, stage))
+	if bootLabel then
+		bootLabel.Text = ("ronik %s  %s"):format(BUILD, stage)
+	end
+end
+boot("start")
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UIS = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Lighting = game:GetService("Lighting")
+boot("services ok")
+
+local LP = Players.LocalPlayer
+if not LP then
+	for _ = 1, 100 do
+		task.wait(0.1)
+		LP = Players.LocalPlayer
+		if LP then
+			break
+		end
+	end
+end
+
+if not LP then
+	boot("no LocalPlayer - run this from the client, not the server")
+	return
+end
+
+-- on-screen boot stage, so a silent executor console still shows progress
+do
+	local ok, made = pcall(function()
+		local parent = LP:FindFirstChildOfClass("PlayerGui")
+		if not parent then
+			return nil
+		end
+
+		for _, name in ipairs({ "RonikBoot", "RonikHub" }) do
+			local stale = parent:FindFirstChild(name)
+			if stale then
+				pcall(function()
+					stale:Destroy()
+				end)
+			end
+		end
+
+		local holder = Instance.new("ScreenGui")
+		holder.Name = "RonikBoot"
+		holder.ResetOnSpawn = false
+		holder.IgnoreGuiInset = true
+		holder.DisplayOrder = 200
+		holder.Parent = parent
+
+		local frame = Instance.new("Frame")
+		frame.Size = UDim2.fromOffset(230, 26)
+		frame.Position = UDim2.fromOffset(12, 12)
+		frame.BackgroundColor3 = Color3.fromRGB(24, 24, 27)
+		frame.BorderSizePixel = 0
+		frame.Parent = holder
+
+		local corner = Instance.new("UICorner")
+		corner.CornerRadius = UDim.new(0, 6)
+		corner.Parent = frame
+
+		local pad = Instance.new("UIPadding")
+		pad.PaddingLeft = UDim.new(0, 10)
+		pad.Parent = frame
+
+		local label = Instance.new("TextLabel")
+		label.Size = UDim2.fromScale(1, 1)
+		label.BackgroundTransparency = 1
+		label.Font = Enum.Font.Gotham
+		label.TextSize = 11
+		label.TextColor3 = Color3.fromRGB(206, 206, 214)
+		label.TextXAlignment = Enum.TextXAlignment.Left
+		label.Text = "ronik loading"
+		label.Parent = frame
+
+		return { holder = holder, label = label }
+	end)
+	if ok and made then
+		bootGui = made.holder
+		bootLabel = made.label
+	end
+end
+
+boot("localplayer ok")
+
+-- re-exec safety
+if type(getgenv().RonikHub_Unload) == "function" then
+	pcall(getgenv().RonikHub_Unload)
+end
+if type(getgenv().MiniHub_Unload) == "function" then
+	pcall(getgenv().MiniHub_Unload)
+end
+getgenv().RonikHub_Unload = nil
+getgenv().MiniHub_Unload = nil
+
+local CFG = {
+	InfStamina = false,
+	ESP = true,
+	Box = true,
+	Names = true,
+	Distance = true,
+	Health = true,
+	Glow = true,
+	MaxDistance = 800,
+	KillerColor = Color3.fromRGB(255, 84, 84),
+	SurvivorColor = Color3.fromRGB(255, 255, 255),
+	GenMarkers = true,
+	GenDone = false,
+	GateMarkers = true,
+	Fullbright = false,
+	KillerAlert = true,
+	AlertRange = 50,
+	AntiStun = false,
+	NoClip = false,
+	SpeedBoost = false,
+	SpeedMul = 1.35,
+}
+
+--== drawing ==--
+local DrawingLib = nil
+do
+	local env = getgenv()
+	if type(env) == "table" and type(env.Drawing) == "table" then
+		DrawingLib = env.Drawing
+	elseif type(rawget(_G, "Drawing")) == "table" then
+		DrawingLib = rawget(_G, "Drawing")
+	end
+end
+local useDrawing = DrawingLib ~= nil and type(DrawingLib.new) == "function"
+
+local connections = {}
+local staminaState = { rig = nil }
+local originalNamecall
+local gui, window
+local unload
+
+--== rig helpers ==--
+local function getOwnRig()
+	local players = workspace:FindFirstChild("PLAYERS")
+	if players then
+		for _, folderName in ipairs({ "ALIVE", "KILLER", "LOBBY" }) do
+			local folder = players:FindFirstChild(folderName)
+			local rig = folder and folder:FindFirstChild(LP.Name)
+			if rig and rig:IsA("Model") then
+				return rig
+			end
+		end
+	end
+	return LP.Character
+end
+
+local function teamFor(model, folderName)
+	local team = model:GetAttribute("Team")
+	if team == "Killer" or team == "Survivor" then
+		return team
+	end
+	return folderName == "KILLER" and "Killer" or "Survivor"
+end
+
+local function collectTargets()
+	local out = {}
+	local players = workspace:FindFirstChild("PLAYERS")
+	local found = false
+
+	if players then
+		for _, folderName in ipairs({ "ALIVE", "KILLER" }) do
+			local folder = players:FindFirstChild(folderName)
+			if folder then
+				for _, model in ipairs(folder:GetChildren()) do
+					if model:IsA("Model") and model.Name ~= LP.Name then
+						found = true
+						out[#out + 1] = { model = model, team = teamFor(model, folderName) }
+					end
+				end
+			end
+		end
+	end
+
+	if not found then
+		for _, player in ipairs(Players:GetPlayers()) do
+			if player ~= LP and player.Character and player.Character.Parent then
+				out[#out + 1] = { model = player.Character, team = "Survivor" }
+			end
+		end
+	end
+
+	return out
+end
+
+local function healthOf(model)
+	local humanoid = model:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.MaxHealth > 0 then
+		return humanoid.Health, humanoid.MaxHealth
+	end
+	local hp = model:GetAttribute("Health")
+	local max = model:GetAttribute("MaxHealth") or model:GetAttribute("BaseMaxHealth")
+	if type(hp) == "number" and type(max) == "number" and max > 0 then
+		return hp, max
+	end
+	return nil, nil
+end
+
+--== world data ==--
+local function currentMapNode()
+	local maps = workspace:FindFirstChild("MAPS")
+	local gameMap = maps and maps:FindFirstChild("GAME MAP")
+	if not gameMap then
+		return nil
+	end
+	local holder = workspace:FindFirstChild("GAME")
+	local value = holder and holder:FindFirstChild("CURRENTMAP")
+	local name = value and value:IsA("StringValue") and value.Value
+	return (name and gameMap:FindFirstChild(name)) or gameMap:GetChildren()[1]
+end
+
+local genCache = { at = 0, list = {} }
+
+local function generatorList()
+	if os.clock() - genCache.at < 2 then
+		return genCache.list
+	end
+
+	local folders = {}
+	local node = currentMapNode()
+	if node then
+		for _, child in ipairs(node:GetChildren()) do
+			if child:IsA("Folder") and child.Name == "Generators" then
+				folders[#folders + 1] = child
+			end
+		end
+		if #folders == 0 then
+			for _, child in ipairs(node:GetDescendants()) do
+				if child:IsA("Folder") and child.Name == "Generators" then
+					folders[#folders + 1] = child
+				end
+			end
+		end
+	end
+
+	local list = {}
+	for _, folder in ipairs(folders) do
+		for _, gen in ipairs(folder:GetChildren()) do
+			if gen:IsA("Model") then
+				list[#list + 1] = gen
+			end
+		end
+	end
+
+	genCache.at = os.clock()
+	genCache.list = list
+	return list
+end
+
+local function generatorDone(gen)
+	return (gen:GetAttribute("Progress") or 0) >= 100 or gen:GetAttribute("Fixed") == true
+end
+
+local gateCache = { at = 0, list = {} }
+
+local function gateAnchor(gate)
+	if gate:IsA("BasePart") then
+		return gate
+	end
+	return gate:FindFirstChild("RootPart") or gate.PrimaryPart
+		or gate:FindFirstChildWhichIsA("BasePart")
+end
+
+local function looksLikeGate(name, action, object)
+	local n = string.lower(name)
+	local a = string.lower(action)
+	local o = string.lower(object)
+	return n:find("gate") or n:find("exit")
+		or a:find("open") or a:find("escape")
+		or o:find("gate") or o:find("exit")
+end
+
+local function gateList()
+	if os.clock() - gateCache.at < 3 then
+		return gateCache.list
+	end
+
+	local found = {}
+	local seen = {}
+	local node = currentMapNode()
+	if node then
+		for _, item in ipairs(node:GetDescendants()) do
+			local candidate = nil
+			if item:IsA("Model") then
+				local lower = item.Name:lower()
+				if lower:find("gate") or lower:find("exit") then
+					candidate = item
+				end
+			elseif item:IsA("ProximityPrompt")
+				and looksLikeGate(item.Parent and item.Parent.Name or "", item.ActionText or "", item.ObjectText or "") then
+				candidate = item:FindFirstAncestorWhichIsA("Model")
+			end
+			if candidate and not seen[candidate] and gateAnchor(candidate) then
+				seen[candidate] = true
+				found[#found + 1] = candidate
+			end
+		end
+	end
+
+	gateCache.at = os.clock()
+	gateCache.list = found
+	return found
+end
+
+local function nearestKillerDistance()
+	local rig = getOwnRig()
+	local origin = rig and rig:FindFirstChild("HumanoidRootPart")
+	if not origin then
+		return math.huge
+	end
+	local players = workspace:FindFirstChild("PLAYERS")
+	local folder = players and players:FindFirstChild("KILLER")
+	if not folder then
+		return math.huge
+	end
+	local best = math.huge
+	for _, model in ipairs(folder:GetChildren()) do
+		if model:IsA("Model") then
+			local root = model:FindFirstChild("HumanoidRootPart") or model.PrimaryPart
+			if root then
+				local distance = (origin.Position - root.Position).Magnitude
+				if distance < best then
+					best = distance
+				end
+			end
+		end
+	end
+	return best
+end
+
+--== projection ==--
+local CORNER_SIGNS = {}
+for x = -0.5, 0.5, 1 do
+	for y = -0.5, 0.5, 1 do
+		for z = -0.5, 0.5, 1 do
+			CORNER_SIGNS[#CORNER_SIGNS + 1] = Vector3.new(x, y, z)
+		end
+	end
+end
+
+local function project(model, camera)
+	local ok, boxCFrame, size = pcall(function()
+		return model:GetBoundingBox()
+	end)
+	if not ok or not boxCFrame then
+		return nil
+	end
+
+	local minX, minY = math.huge, math.huge
+	local maxX, maxY = -math.huge, -math.huge
+	local visible = false
+
+	for _, sign in ipairs(CORNER_SIGNS) do
+		local world = boxCFrame:PointToWorldSpace(
+			Vector3.new(size.X * sign.X, size.Y * sign.Y, size.Z * sign.Z)
+		)
+		local point = camera:WorldToViewportPoint(world)
+		if point.Z > 0 then
+			visible = true
+			minX = math.min(minX, point.X)
+			minY = math.min(minY, point.Y)
+			maxX = math.max(maxX, point.X)
+			maxY = math.max(maxY, point.Y)
+		end
+	end
+
+	if not visible then
+		return nil
+	end
+
+	return {
+		x = minX,
+		y = minY,
+		w = math.max(maxX - minX, 1),
+		h = math.max(maxY - minY, 1),
+		distance = (camera.CFrame.Position - boxCFrame.Position).Magnitude,
+	}
+end
+
+--== esp pools ==--
+local drawPool = {}
+local highlightPool = {}
+local glowPool = {}
+
+local ESP_KEYS = { "box", "name", "dist", "hp" }
+local drawingFailed = false
+
+local function newDrawingEsp()
+	local ok, item = pcall(function()
+		local made = {}
+
+		made.box = DrawingLib.new("Square")
+		made.box.Thickness = 1
+		made.box.Filled = false
+		made.box.Visible = false
+
+		made.name = DrawingLib.new("Text")
+		made.name.Size = 14
+		made.name.Center = true
+		made.name.Outline = true
+		made.name.OutlineColor = Color3.new(0, 0, 0)
+		made.name.Visible = false
+
+		made.dist = DrawingLib.new("Text")
+		made.dist.Size = 13
+		made.dist.Center = true
+		made.dist.Outline = true
+		made.dist.OutlineColor = Color3.new(0, 0, 0)
+		made.dist.Visible = false
+
+		made.hp = DrawingLib.new("Square")
+		made.hp.Filled = true
+		made.hp.Thickness = 0
+		made.hp.Visible = false
+
+		return made
+	end)
+
+	if ok then
+		return item
+	end
+	return nil
+end
+
+local function hideEsp(item)
+	for _, key in ipairs(ESP_KEYS) do
+		local drawing = item[key]
+		if drawing then
+			drawing.Visible = false
+		end
+	end
+end
+
+local function destroyEsp(item)
+	for _, key in ipairs(ESP_KEYS) do
+		local drawing = item[key]
+		if drawing then
+			pcall(function()
+				drawing.Visible = false
+				drawing:Remove()
+			end)
+		end
+	end
+end
+
+local function newHighlightEsp(model)
+	local item = {}
+
+	local highlight = Instance.new("Highlight")
+	highlight.Name = "RonikHubESP"
+	highlight.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	highlight.FillTransparency = 0.7
+	highlight.OutlineTransparency = 0.15
+	highlight.Adornee = model
+	highlight.Parent = model
+	item.highlight = highlight
+
+	local billboard = Instance.new("BillboardGui")
+	billboard.Name = "RonikHubTag"
+	billboard.Adornee = model
+	billboard.Size = UDim2.fromOffset(180, 18)
+	billboard.StudsOffset = Vector3.new(0, 3, 0)
+	billboard.AlwaysOnTop = true
+	billboard.Parent = model
+	item.billboard = billboard
+
+	local label = Instance.new("TextLabel")
+	label.BackgroundTransparency = 1
+	label.Size = UDim2.fromScale(1, 1)
+	label.Font = Enum.Font.GothamBold
+	label.TextSize = 13
+	label.TextColor3 = Color3.new(1, 1, 1)
+	label.TextStrokeTransparency = 0
+	label.Text = model.Name
+	label.Parent = billboard
+	item.label = label
+
+	return item
+end
+
+local function newGlow(model)
+	local glow = Instance.new("Highlight")
+	glow.Name = "RonikHubGlow"
+	glow.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
+	glow.FillTransparency = 0.72
+	glow.OutlineTransparency = 0.25
+	glow.Adornee = model
+	glow.Parent = model
+	return glow
+end
+
+local function distanceTo(model, camera)
+	local ok, boxCFrame = pcall(function()
+		return model:GetBoundingBox()
+	end)
+	if not ok or not boxCFrame then
+		return math.huge
+	end
+	return (camera.CFrame.Position - boxCFrame.Position).Magnitude
+end
+
+local function renderEsp()
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+
+	local targets = collectTargets()
+	local seen = {}
+
+	for _, target in ipairs(targets) do
+		local model = target.model
+		if model.Parent and not seen[model] then
+			seen[model] = true
+			local color = target.team == "Killer" and CFG.KillerColor or CFG.SurvivorColor
+
+			if useDrawing then
+				local glow = glowPool[model]
+				if CFG.Glow and distanceTo(model, camera) <= CFG.MaxDistance then
+					if not glow then
+						glow = newGlow(model)
+						glowPool[model] = glow
+					end
+					glow.Enabled = true
+					glow.FillColor = color
+					glow.OutlineColor = color
+				elseif glow then
+					glow.Enabled = false
+				end
+
+				local item = drawPool[model]
+				if not item then
+					item = newDrawingEsp()
+					if item then
+						drawPool[model] = item
+					else
+						if not drawingFailed then
+							drawingFailed = true
+							boot("drawing failed - highlight fallback")
+						end
+						useDrawing = false
+						break
+					end
+				end
+
+				local box = project(model, camera)
+				if box and box.distance <= CFG.MaxDistance then
+					item.box.Visible = CFG.Box
+					item.box.Color = color
+					item.box.Position = Vector2.new(box.x, box.y)
+					item.box.Size = Vector2.new(box.w, box.h)
+
+					item.name.Visible = CFG.Names
+					item.name.Text = target.team == "Killer"
+						and ("KILLER - " .. model.Name)
+						or model.Name
+					item.name.Color = color
+					item.name.Position = Vector2.new(box.x + box.w * 0.5, box.y - 16)
+
+					item.dist.Visible = CFG.Distance
+					item.dist.Text = ("%d studs"):format(math.floor(box.distance))
+					item.dist.Color = color
+					item.dist.Position = Vector2.new(box.x + box.w * 0.5, box.y + box.h + 2)
+
+					local health, maxHealth = healthOf(model)
+					local showHealth = CFG.Health and health ~= nil and maxHealth ~= nil and maxHealth > 0
+					item.hp.Visible = showHealth
+					if showHealth then
+						local ratio = math.clamp(health / maxHealth, 0, 1)
+						item.hp.Color = Color3.fromRGB(235, 70, 70):Lerp(Color3.fromRGB(90, 220, 130), ratio)
+						item.hp.Position = Vector2.new(box.x - 6, box.y + box.h * (1 - ratio))
+						item.hp.Size = Vector2.new(3, box.h * ratio)
+					end
+				else
+					hideEsp(item)
+				end
+			else
+				local item = highlightPool[model]
+				if not item then
+					item = newHighlightEsp(model)
+					highlightPool[model] = item
+				end
+				item.highlight.Enabled = true
+				item.highlight.FillColor = color
+				item.highlight.OutlineColor = color
+				item.billboard.Enabled = true
+
+				local root = model:FindFirstChild("HumanoidRootPart")
+					or model:FindFirstChild("RootPart")
+					or model.PrimaryPart
+				local distance = root and math.floor((camera.CFrame.Position - root.Position).Magnitude) or 0
+				item.label.Text = ("%s  [%d]"):format(model.Name, distance)
+				item.label.TextColor3 = color
+			end
+		end
+	end
+
+	for model, item in pairs(drawPool) do
+		if not seen[model] then
+			destroyEsp(item)
+			drawPool[model] = nil
+		end
+	end
+
+	for model, item in pairs(highlightPool) do
+		if not seen[model] then
+			if item.highlight and item.highlight.Parent then
+				item.highlight:Destroy()
+			end
+			if item.billboard and item.billboard.Parent then
+				item.billboard:Destroy()
+			end
+			highlightPool[model] = nil
+		end
+	end
+
+	for model, glow in pairs(glowPool) do
+		if not seen[model] then
+			if glow.Parent then
+				glow:Destroy()
+			end
+			glowPool[model] = nil
+		end
+	end
+end
+
+--== fullbright ==--
+local savedLighting = nil
+
+local function applyFullbright()
+	Lighting.Brightness = 3
+	Lighting.Ambient = Color3.fromRGB(180, 180, 180)
+	Lighting.OutdoorAmbient = Color3.fromRGB(180, 180, 180)
+	Lighting.FogEnd = 1e6
+	Lighting.FogStart = 0
+	Lighting.GlobalShadows = false
+	Lighting.ClockTime = 14
+	for _, fx in ipairs(Lighting:GetChildren()) do
+		if fx:IsA("Atmosphere") then
+			fx.Density = 0
+			fx.Haze = 0
+			fx.Glare = 0
+		elseif fx:IsA("BlurEffect") then
+			fx.Size = 0
+		elseif fx:IsA("ColorCorrectionEffect") then
+			fx.Brightness = 0.05
+			fx.Contrast = 0
+			fx.Saturation = 0
+			fx.TintColor = Color3.fromRGB(255, 255, 255)
+		end
+	end
+end
+
+local function saveLighting()
+	savedLighting = {
+		Brightness = Lighting.Brightness,
+		Ambient = Lighting.Ambient,
+		OutdoorAmbient = Lighting.OutdoorAmbient,
+		FogEnd = Lighting.FogEnd,
+		FogStart = Lighting.FogStart,
+		GlobalShadows = Lighting.GlobalShadows,
+		ClockTime = Lighting.ClockTime,
+		fx = {},
+	}
+	for _, fx in ipairs(Lighting:GetChildren()) do
+		if fx:IsA("Atmosphere") then
+			savedLighting.fx[fx] = { Density = fx.Density, Haze = fx.Haze, Glare = fx.Glare }
+		elseif fx:IsA("BlurEffect") then
+			savedLighting.fx[fx] = { Size = fx.Size }
+		elseif fx:IsA("ColorCorrectionEffect") then
+			savedLighting.fx[fx] = {
+				Brightness = fx.Brightness,
+				Contrast = fx.Contrast,
+				Saturation = fx.Saturation,
+				TintColor = fx.TintColor,
+			}
+		end
+	end
+end
+
+local function setFullbright(on)
+	if on then
+		if not savedLighting then
+			saveLighting()
+		end
+		applyFullbright()
+	elseif savedLighting then
+		Lighting.Brightness = savedLighting.Brightness
+		Lighting.Ambient = savedLighting.Ambient
+		Lighting.OutdoorAmbient = savedLighting.OutdoorAmbient
+		Lighting.FogEnd = savedLighting.FogEnd
+		Lighting.FogStart = savedLighting.FogStart
+		Lighting.GlobalShadows = savedLighting.GlobalShadows
+		Lighting.ClockTime = savedLighting.ClockTime
+		for fx, props in pairs(savedLighting.fx) do
+			if fx.Parent then
+				for key, value in pairs(props) do
+					pcall(function()
+						fx[key] = value
+					end)
+				end
+			end
+		end
+		savedLighting = nil
+	end
+end
+
+--== world markers ==--
+local genPool = {}
+local gatePool = {}
+
+local function newMarker()
+	local ok, marker = pcall(function()
+		local item = {
+			box = DrawingLib.new("Square"),
+			text = DrawingLib.new("Text"),
+		}
+		item.box.Thickness = 1
+		item.box.Filled = false
+		item.box.Visible = false
+		item.text.Size = 14
+		item.text.Center = true
+		item.text.Outline = true
+		item.text.OutlineColor = Color3.new(0, 0, 0)
+		item.text.Visible = false
+		return item
+	end)
+	if ok then
+		return marker
+	end
+	return nil
+end
+
+local function drawMarker(pool, key, camera, center, label, color)
+	local screen, onScreen = camera:WorldToViewportPoint(center)
+	if not (screen.Z > 0 and onScreen) then
+		return false
+	end
+
+	local marker = pool[key]
+	if not marker then
+		marker = newMarker()
+		if not marker then
+			return false
+		end
+		pool[key] = marker
+	end
+
+	local distance = (camera.CFrame.Position - center).Magnitude
+	local size = math.clamp(2600 / math.max(distance, 8), 16, 90)
+
+	local ok = pcall(function()
+		marker.box.Visible = true
+		marker.box.Color = color
+		marker.box.Position = Vector2.new(screen.X - size, screen.Y - size)
+		marker.box.Size = Vector2.new(size * 2, size * 2)
+
+		marker.text.Visible = true
+		marker.text.Color = color
+		marker.text.Position = Vector2.new(screen.X, screen.Y - size - 16)
+		marker.text.Text = ("%s  %d studs"):format(label, distance)
+	end)
+
+	if not ok then
+		pool[key] = nil
+		pcall(function()
+			marker.box:Remove()
+		end)
+		pcall(function()
+			marker.text:Remove()
+		end)
+		return false
+	end
+
+	return true
+end
+
+local function dropMarker(pool, key)
+	local marker = pool[key]
+	if not marker then
+		return
+	end
+	pcall(function()
+		marker.box.Visible = false
+		marker.box:Remove()
+		marker.text.Visible = false
+		marker.text:Remove()
+	end)
+	pool[key] = nil
+end
+
+local function hideMarkers(pool)
+	for _, marker in pairs(pool) do
+		marker.box.Visible = false
+		marker.text.Visible = false
+	end
+end
+
+local alertBox, alertLabel
+if useDrawing then
+	pcall(function()
+		alertBox = DrawingLib.new("Square")
+		alertBox.Thickness = 3
+		alertBox.Filled = false
+		alertBox.Visible = false
+		alertLabel = DrawingLib.new("Text")
+		alertLabel.Size = 20
+		alertLabel.Center = true
+		alertLabel.Outline = true
+		alertLabel.OutlineColor = Color3.new(0, 0, 0)
+		alertLabel.Visible = false
+	end)
+	if not alertLabel then
+		alertBox = nil
+	end
+end
+
+local lastFullbright = 0
+
+local function renderWorld(camera)
+	local now = os.clock()
+
+	if CFG.Fullbright and now - lastFullbright > 1 then
+		lastFullbright = now
+		pcall(applyFullbright)
+	end
+
+	if CFG.GenMarkers and useDrawing then
+		local seen = {}
+		for _, gen in ipairs(generatorList()) do
+			local done = generatorDone(gen)
+			local root = gen.Parent and (gen:FindFirstChild("RootPart") or gen.PrimaryPart)
+			if root and (CFG.GenDone or not done) then
+				local center = root.Position + Vector3.new(0, 2, 0)
+				local color = done and Color3.fromRGB(90, 220, 130) or Color3.fromRGB(255, 176, 64)
+				local label = ("GEN %d%%"):format(math.floor((gen:GetAttribute("Progress") or 0) + 0.5))
+				if drawMarker(genPool, gen, camera, center, label, color) then
+					seen[gen] = true
+				end
+			end
+		end
+		for gen in pairs(genPool) do
+			if not seen[gen] then
+				dropMarker(genPool, gen)
+			end
+		end
+	else
+		hideMarkers(genPool)
+	end
+
+	if CFG.GateMarkers and useDrawing then
+		local gens = generatorList()
+		local endgame = #gens > 0
+		for _, gen in ipairs(gens) do
+			if not generatorDone(gen) then
+				endgame = false
+				break
+			end
+		end
+
+		local seen = {}
+		for _, gate in ipairs(gateList()) do
+			local anchor = gate.Parent and gateAnchor(gate)
+			if anchor then
+				local center = anchor.Position + Vector3.new(0, 3, 0)
+				local color = endgame and Color3.fromRGB(120, 255, 200) or Color3.fromRGB(150, 150, 170)
+				local label = endgame and "GATE OPEN" or "GATE"
+				if drawMarker(gatePool, gate, camera, center, label, color) then
+					seen[gate] = true
+				end
+			end
+		end
+		for gate in pairs(gatePool) do
+			if not seen[gate] then
+				dropMarker(gatePool, gate)
+			end
+		end
+	else
+		hideMarkers(gatePool)
+	end
+
+	if alertBox and alertLabel then
+		local distance = nearestKillerDistance()
+		local near = CFG.KillerAlert and distance <= CFG.AlertRange
+		alertBox.Visible = near
+		alertLabel.Visible = near
+		if near then
+			local viewport = camera.ViewportSize
+			alertBox.Position = Vector2.new(0, 0)
+			alertBox.Size = viewport
+			alertBox.Color = CFG.KillerColor
+			alertBox.Transparency = 0.2 + 0.35 * (0.5 + 0.5 * math.sin(now * 7))
+			alertLabel.Color = CFG.KillerColor
+			alertLabel.Position = Vector2.new(viewport.X / 2, viewport.Y * 0.2)
+			alertLabel.Text = ("KILLER %d STUDS"):format(math.floor(distance))
+		end
+	end
+end
+
+--== movement ==--
+local noClipParts = {}
+
+local function setNoClip(on)
+	if on then
+		noClipParts = {}
+		local rig = getOwnRig()
+		if rig then
+			for _, part in ipairs(rig:GetDescendants()) do
+				if part:IsA("BasePart") then
+					noClipParts[#noClipParts + 1] = part
+					pcall(function()
+						part.CanCollide = false
+					end)
+				end
+			end
+		end
+		return
+	end
+	for _, part in ipairs(noClipParts) do
+		if part.Parent then
+			pcall(function()
+				part.CanCollide = true
+			end)
+		end
+	end
+	noClipParts = {}
+end
+
+local function enforceAntiStun(rig)
+	for _, name in ipairs({ "Stun", "Stunned", "CantMove", "Ragdoll", "Frozen", "Downed", "InGrab", "StunnedByBat" }) do
+		local value = rig:GetAttribute(name)
+		if value == true then
+			pcall(function()
+				rig:SetAttribute(name, false)
+			end)
+		elseif type(value) == "number" and value > 0 then
+			pcall(function()
+				rig:SetAttribute(name, 0)
+			end)
+		end
+	end
+	if rig:GetAttribute("CanRun") == false then
+		pcall(function()
+			rig:SetAttribute("CanRun", true)
+		end)
+	end
+
+	local humanoid = rig:FindFirstChildOfClass("Humanoid")
+	if not humanoid then
+		return
+	end
+	pcall(function()
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.FallingDown, false)
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Ragdoll, false)
+		humanoid:SetStateEnabled(Enum.HumanoidStateType.Physics, false)
+		humanoid.PlatformStand = false
+	end)
+	if humanoid.WalkSpeed < 0.05 and humanoid:GetState() ~= Enum.HumanoidStateType.Seated then
+		humanoid.WalkSpeed = tonumber(rig:GetAttribute("WalkSpeed")) or 16
+	end
+	local state = humanoid:GetState()
+	if state == Enum.HumanoidStateType.FallingDown
+		or state == Enum.HumanoidStateType.Ragdoll
+		or state == Enum.HumanoidStateType.Physics then
+		pcall(function()
+			humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+		end)
+	end
+end
+
+local function boostSpeed(rig)
+	if not rig:GetAttribute("RonikBoosted") then
+		local walk = rig:GetAttribute("WalkSpeed")
+		local run = rig:GetAttribute("RunSpeed")
+		if type(walk) == "number" then
+			rig:SetAttribute("RonikWalkBase", walk)
+			rig:SetAttribute("RonikRunBase", type(run) == "number" and run or walk)
+			rig:SetAttribute("RonikBoosted", true)
+		end
+		return
+	end
+	local baseWalk = rig:GetAttribute("RonikWalkBase")
+	if type(baseWalk) == "number" then
+		pcall(function()
+			rig:SetAttribute("WalkSpeed", baseWalk * CFG.SpeedMul)
+		end)
+	end
+	local baseRun = rig:GetAttribute("RonikRunBase")
+	if type(baseRun) == "number" then
+		pcall(function()
+			rig:SetAttribute("RunSpeed", baseRun * CFG.SpeedMul)
+		end)
+	end
+end
+
+local function restoreSpeed(rig)
+	local baseWalk = rig:GetAttribute("RonikWalkBase")
+	local baseRun = rig:GetAttribute("RonikRunBase")
+	if type(baseWalk) == "number" then
+		pcall(function()
+			rig:SetAttribute("WalkSpeed", baseWalk)
+		end)
+	end
+	if type(baseRun) == "number" then
+		pcall(function()
+			rig:SetAttribute("RunSpeed", baseRun)
+		end)
+	end
+	pcall(function()
+		rig:SetAttribute("RonikBoosted", false)
+	end)
+end
+
+--== ui ==--
+-- Nebula uses Obsidian's default theme, sidebar tabs, and paired groupboxes.
+-- API checked against deividcomsono/Obsidian at this exact commit.
+local OBSIDIAN_COMMIT = "a5835067114abfef44020324803e359e672bc4c7"
+local OBSIDIAN_URL = "https://raw.githubusercontent.com/deividcomsono/Obsidian/"
+	.. OBSIDIAN_COMMIT .. "/Library.lua"
+local uiLibrary
+
+-- Native fallback follows Nebula's compact fallback when HTTP or Obsidian fails.
+-- It owns its input connections; every callback stops when the UI is unloaded.
+local function makeFallbackLibrary()
+	local library = {
+		Unloaded = false,
+		Toggled = true,
+		Signals = {},
+		UnloadSignals = {},
+		Toggles = {},
+		Options = {},
+	}
+	local dragging, activeSlider
+	local dragStart, startPosition
+	local main
+	local accent = Color3.fromRGB(110, 150, 255)
+	local function new(class, props, parent)
+		local object = Instance.new(class)
+		for key, value in pairs(props or {}) do
+			object[key] = value
+		end
+		object.Parent = parent
+		return object
+	end
+	local function connect(signal, callback)
+		local connection = signal:Connect(callback)
+		table.insert(library.Signals, connection)
+		return connection
+	end
+	local function label(parent, text, height)
+		return new("TextLabel", {
+			Size = UDim2.new(1, 0, 0, height or 20),
+			BackgroundTransparency = 1,
+			Font = Enum.Font.Gotham,
+			TextSize = 12,
+			TextColor3 = Color3.fromRGB(220, 220, 228),
+			TextXAlignment = Enum.TextXAlignment.Left,
+			Text = text,
+		}, parent)
+	end
+	local function rounded(object, radius)
+		new("UICorner", { CornerRadius = UDim.new(0, radius or 4) }, object)
+	end
+	function library:Toggle(value)
+		if self.Unloaded then
+			return
+		end
+		self.Toggled = value == nil and not self.Toggled or value == true
+		dragging, activeSlider = nil, nil
+		if main then
+			main.Visible = self.Toggled
+		end
+	end
+	function library:OnUnload(callback)
+		table.insert(self.UnloadSignals, callback)
+	end
+	function library:Unload()
+		if self.Unloaded then
+			return
+		end
+		self.Unloaded = true
+		self.Toggled = false
+		dragging, activeSlider = nil, nil
+		for _, connection in ipairs(self.Signals) do
+			connection:Disconnect()
+		end
+		table.clear(self.Signals)
+		if self.ScreenGui then
+			self.ScreenGui:Destroy()
+			self.ScreenGui = nil
+		end
+		for _, callback in ipairs(self.UnloadSignals) do
+			pcall(callback)
+		end
+		table.clear(self.UnloadSignals)
+	end
+	function library:CreateWindow(info)
+		local parent = LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui", 10)
+		assert(parent, "Ronik Hub: PlayerGui unavailable; UI could not be created")
+		self.ScreenGui = new("ScreenGui", {
+			Name = "RonikHub",
+			ResetOnSpawn = false,
+			IgnoreGuiInset = true,
+			ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+			DisplayOrder = 100,
+		}, parent)
+		main = new("Frame", {
+			Name = "Window",
+			Size = UDim2.fromOffset(560, 430),
+			Position = UDim2.fromScale(0.5, 0.5),
+			AnchorPoint = Vector2.new(0.5, 0.5),
+			BackgroundColor3 = Color3.fromRGB(20, 20, 24),
+			BorderSizePixel = 0,
+		}, self.ScreenGui)
+		rounded(main, 8)
+		new("UIStroke", { Color = Color3.fromRGB(58, 58, 68) }, main)
+		local scale = new("UIScale", { Scale = 1 }, main)
+		local function fitViewport()
+			local camera = workspace.CurrentCamera
+			if camera then
+				scale.Scale = math.clamp(math.min(
+					(camera.ViewportSize.X - 24) / 560,
+					(camera.ViewportSize.Y - 24) / 430
+				), 0.1, 1)
+			end
+		end
+		local viewportConnection
+		local function watchCamera()
+			if viewportConnection then
+				viewportConnection:Disconnect()
+				viewportConnection = nil
+			end
+			local camera = workspace.CurrentCamera
+			if camera then
+				viewportConnection = camera:GetPropertyChangedSignal("ViewportSize"):Connect(fitViewport)
+			end
+			fitViewport()
+		end
+		connect(workspace:GetPropertyChangedSignal("CurrentCamera"), watchCamera)
+		self:OnUnload(function()
+			if viewportConnection then
+				viewportConnection:Disconnect()
+			end
+		end)
+		watchCamera()
+		local titleBar = new("Frame", {
+			Size = UDim2.new(1, 0, 0, 34),
+			BackgroundColor3 = Color3.fromRGB(28, 28, 34),
+			BorderSizePixel = 0,
+			Active = true,
+		}, main)
+		rounded(titleBar, 8)
+		local title = label(titleBar, info.Title, 34)
+		title.Position = UDim2.fromOffset(12, 0)
+		title.Size = UDim2.new(1, -56, 0, 34)
+		title.Font = Enum.Font.GothamMedium
+		local close = new("TextButton", {
+			Position = UDim2.new(1, -34, 0, 0),
+			Size = UDim2.fromOffset(28, 34),
+			BackgroundTransparency = 1,
+			Text = "x",
+			TextColor3 = Color3.fromRGB(200, 200, 210),
+			Font = Enum.Font.GothamBold,
+			TextSize = 14,
+		}, titleBar)
+		connect(close.MouseButton1Click, function()
+			self:Toggle(false)
+		end)
+		local tabs = new("ScrollingFrame", {
+			Position = UDim2.fromOffset(8, 38),
+			Size = UDim2.new(1, -16, 0, 32),
+			BackgroundTransparency = 1,
+			BorderSizePixel = 0,
+			CanvasSize = UDim2.fromOffset(0, 0),
+			AutomaticCanvasSize = Enum.AutomaticSize.X,
+			ScrollingDirection = Enum.ScrollingDirection.X,
+			ScrollBarThickness = 2,
+		}, main)
+		new("UIListLayout", {
+			FillDirection = Enum.FillDirection.Horizontal,
+			Padding = UDim.new(0, 6),
+			SortOrder = Enum.SortOrder.LayoutOrder,
+		}, tabs)
+		local content = new("Frame", {
+			Position = UDim2.fromOffset(10, 78),
+			Size = UDim2.new(1, -20, 1, -106),
+			BackgroundTransparency = 1,
+		}, main)
+		local footer = label(main, info.Footer, 22)
+		footer.Position = UDim2.new(0, 12, 1, -24)
+		footer.Size = UDim2.new(1, -24, 0, 22)
+		footer.TextSize = 10
+		footer.TextColor3 = Color3.fromRGB(150, 150, 160)
+		local pages, buttons = {}, {}
+		local windowApi = { MainFrame = main }
+		function windowApi:AddTab(name)
+			local button = new("TextButton", {
+				Size = UDim2.fromOffset(math.max(66, #name * 8 + 16), 24),
+				BackgroundColor3 = Color3.fromRGB(34, 34, 42),
+				BorderSizePixel = 0,
+				Text = name,
+				Font = Enum.Font.GothamMedium,
+				TextSize = 12,
+				TextColor3 = Color3.fromRGB(220, 220, 228),
+				LayoutOrder = #buttons + 1,
+			}, tabs)
+			rounded(button)
+			local page = new("Frame", {
+				Size = UDim2.fromScale(1, 1),
+				BackgroundTransparency = 1,
+				Visible = #pages == 0,
+			}, content)
+			table.insert(pages, page)
+			table.insert(buttons, button)
+			local function selectPage()
+				if library.Unloaded then
+					return
+				end
+				for index, candidate in ipairs(pages) do
+					candidate.Visible = candidate == page
+					buttons[index].BackgroundColor3 = candidate == page
+						and Color3.fromRGB(48, 58, 78) or Color3.fromRGB(34, 34, 42)
+				end
+			end
+			connect(button.MouseButton1Click, selectPage)
+			if #pages == 1 then
+				selectPage()
+			end
+			local columns = {}
+			for side = 1, 2 do
+				columns[side] = new("ScrollingFrame", {
+					Position = UDim2.new((side - 1) * 0.5, side == 2 and 4 or 0, 0, 0),
+					Size = UDim2.new(0.5, -4, 1, 0),
+					BackgroundTransparency = 1,
+					BorderSizePixel = 0,
+					ScrollBarThickness = 3,
+					CanvasSize = UDim2.fromOffset(0, 0),
+					AutomaticCanvasSize = Enum.AutomaticSize.Y,
+				}, page)
+				new("UIListLayout", {
+					Padding = UDim.new(0, 8),
+					SortOrder = Enum.SortOrder.LayoutOrder,
+				}, columns[side])
+			end
+			local function groupbox(side, titleText)
+				local holder = new("Frame", {
+					Size = UDim2.new(1, -6, 0, 0),
+					AutomaticSize = Enum.AutomaticSize.Y,
+					BackgroundColor3 = Color3.fromRGB(28, 28, 34),
+					BorderSizePixel = 0,
+					LayoutOrder = #columns[side]:GetChildren(),
+				}, columns[side])
+				rounded(holder, 6)
+				new("UIPadding", {
+					PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+					PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8),
+				}, holder)
+				new("UIListLayout", {
+					Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder,
+				}, holder)
+				local heading = label(holder, titleText)
+				heading.Font = Enum.Font.GothamBold
+				local order = 0
+				local function row(height)
+					order += 1
+					return new("Frame", {
+						Size = UDim2.new(1, 0, 0, height),
+						BackgroundTransparency = 1,
+						LayoutOrder = order,
+					}, holder)
+				end
+				local group = {}
+				function group:AddLabel(text, wrap)
+					order += 1
+					local textLabel = label(holder, tostring(text))
+					textLabel.LayoutOrder = order
+					textLabel.TextWrapped = wrap == true
+					textLabel.AutomaticSize = Enum.AutomaticSize.Y
+					local result = {}
+					function result:SetText(value)
+						if not library.Unloaded then
+							textLabel.Text = tostring(value)
+						end
+					end
+					return result
+				end
+				function group:AddDivider()
+					local divider = row(1)
+					divider.BackgroundColor3 = Color3.fromRGB(54, 54, 64)
+				end
+				function group:AddToggle(index, info)
+					local container = row(26)
+					local hit = new("TextButton", {
+						Size = UDim2.fromScale(1, 1), Text = "",
+						BackgroundColor3 = Color3.fromRGB(22, 22, 28),
+						BorderSizePixel = 0,
+					}, container)
+					rounded(hit)
+					local textLabel = label(hit, info.Text, 26)
+					textLabel.Position = UDim2.fromOffset(6, 0)
+					textLabel.Size = UDim2.new(1, -44, 1, 0)
+					textLabel.TextSize = 11
+					local state = label(hit, "", 26)
+					state.Position = UDim2.new(1, -36, 0, 0)
+					state.Size = UDim2.fromOffset(32, 26)
+					state.TextSize = 10
+					local result = { Value = info.Default == true }
+					local function paint()
+						state.Text = result.Value and "ON" or "OFF"
+						state.TextColor3 = result.Value and accent or Color3.fromRGB(140, 140, 150)
+					end
+					function result:SetValue(value)
+						if library.Unloaded then
+							return
+						end
+						self.Value = value == true
+						paint()
+						if info.Callback then
+							info.Callback(self.Value)
+						end
+					end
+					connect(hit.MouseButton1Click, function()
+						result:SetValue(not result.Value)
+					end)
+					paint()
+					library.Toggles[index] = result
+					return result
+				end
+				function group:AddSlider(index, info)
+					local container = row(44)
+					local textLabel = label(container, "", 20)
+					local track = new("TextButton", {
+						Position = UDim2.fromOffset(0, 27),
+						Size = UDim2.new(1, 0, 0, 10),
+						BackgroundColor3 = Color3.fromRGB(44, 44, 52),
+						BorderSizePixel = 0, Text = "", AutoButtonColor = false,
+					}, container)
+					rounded(track)
+					local fill = new("Frame", {
+						Size = UDim2.fromScale(0, 1),
+						BackgroundColor3 = accent, BorderSizePixel = 0,
+					}, track)
+					rounded(fill)
+					local result = { Value = info.Default }
+					local function paint()
+						fill.Size = UDim2.fromScale((result.Value - info.Min) / (info.Max - info.Min), 1)
+						textLabel.Text = info.Text .. ": " .. tostring(result.Value) .. (info.Suffix or "")
+					end
+					function result:SetValue(value)
+						if library.Unloaded then
+							return
+						end
+						local roundedValue = math.floor(math.clamp(value, info.Min, info.Max) + 0.5)
+						if roundedValue == self.Value then
+							return
+						end
+						self.Value = roundedValue
+						paint()
+						if info.Callback then
+							info.Callback(self.Value)
+						end
+					end
+					local function update(input)
+						local ratio = math.clamp(
+							(input.Position.X - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1),
+							0, 1
+						)
+						result:SetValue(info.Min + (info.Max - info.Min) * ratio)
+					end
+					connect(track.InputBegan, function(input)
+						if input.UserInputType == Enum.UserInputType.MouseButton1
+							or input.UserInputType == Enum.UserInputType.Touch then
+							activeSlider = { update = update, input = input }
+							update(input)
+						end
+					end)
+					paint()
+					library.Options[index] = result
+					return result
+				end
+				function group:AddButton(info)
+					local button = new("TextButton", {
+						Size = UDim2.fromScale(1, 1), Text = info.Text,
+						BackgroundColor3 = Color3.fromRGB(34, 34, 42),
+						TextColor3 = Color3.fromRGB(230, 230, 238),
+						BorderSizePixel = 0, Font = Enum.Font.Gotham, TextSize = 12,
+					}, row(26))
+					rounded(button)
+					connect(button.MouseButton1Click, function()
+						if not library.Unloaded and info.Func then
+							info.Func()
+						end
+					end)
+					return button
+				end
+				return group
+			end
+			return {
+				AddLeftGroupbox = function(_, name)
+					return groupbox(1, name)
+				end,
+				AddRightGroupbox = function(_, name)
+					return groupbox(2, name)
+				end,
+			}
+		end
+		connect(titleBar.InputBegan, function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1
+				or input.UserInputType == Enum.UserInputType.Touch then
+				dragging = input
+				dragStart, startPosition = input.Position, main.Position
+			end
+		end)
+		connect(UIS.InputChanged, function(input)
+			if self.Unloaded or not self.Toggled then
+				return
+			end
+			if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input == dragging) then
+				local delta = input.Position - dragStart
+				main.Position = UDim2.new(
+					startPosition.X.Scale, startPosition.X.Offset + delta.X,
+					startPosition.Y.Scale, startPosition.Y.Offset + delta.Y
+				)
+			elseif activeSlider and (input.UserInputType == Enum.UserInputType.MouseMovement
+				or input == activeSlider.input) then
+				activeSlider.update(input)
+			end
+		end)
+		connect(UIS.InputEnded, function(input)
+			if input.UserInputType == Enum.UserInputType.MouseButton1 or input == dragging then
+				dragging = nil
+			end
+			if activeSlider and (input.UserInputType == Enum.UserInputType.MouseButton1
+				or input == activeSlider.input) then
+				activeSlider = nil
+			end
+		end)
+		connect(UIS.InputBegan, function(input, processed)
+			if not processed and not UIS:GetFocusedTextBox() and input.KeyCode == info.ToggleKeybind then
+				self:Toggle()
+			end
+		end)
+		return windowApi
+	end
+	return library
+end
+
+local function loadUiLibrary()
+	boot("loading Obsidian UI")
+	local ok, library = pcall(function()
+		return loadstring(game:HttpGet(OBSIDIAN_URL, true))()
+	end)
+	if ok and type(library) == "table" and type(library.CreateWindow) == "function"
+		and type(library.Unload) == "function" and type(library.OnUnload) == "function" then
+		return library
+	end
+	if ok and type(library) == "table" and type(library.Unload) == "function" then
+		pcall(function()
+			library:Unload()
+		end)
+	end
+	boot("Obsidian unavailable - using native Nebula layout")
+	return makeFallbackLibrary()
+end
+
+uiLibrary = loadUiLibrary()
+local windowInfo = {
+	Title = "Ronik Hub",
+	Footer = "ESP / world markers / movement",
+	Icon = "moon",
+	NotifySide = "Right",
+	ToggleKeybind = Enum.KeyCode.RightShift,
+}
+local uiOk, uiWindow = pcall(function()
+	return uiLibrary:CreateWindow(windowInfo)
+end)
+if not uiOk then
+	pcall(function()
+		uiLibrary:Unload()
+	end)
+	boot("Obsidian window failed - using native Nebula layout")
+	uiLibrary = makeFallbackLibrary()
+	uiWindow = uiLibrary:CreateWindow(windowInfo)
+end
+gui, window = uiLibrary.ScreenGui, uiWindow.MainFrame
+
+local Tabs = {
+	Home = uiWindow:AddTab("Home", "home"),
+	Visuals = uiWindow:AddTab("Visuals", "eye"),
+	World = uiWindow:AddTab("World", "globe"),
+	Movement = uiWindow:AddTab("Movement", "wind"),
+	Credits = uiWindow:AddTab("Credits", "heart"),
+	Settings = uiWindow:AddTab("Settings", "settings"),
+}
+local welcome = Tabs.Home:AddLeftGroupbox("Welcome", "home")
+welcome:AddLabel("Ronik Hub", true)
+welcome:AddDivider()
+welcome:AddLabel("Movement, player ESP, and world markers for Bite by Daylight.", true)
+welcome:AddLabel("Select a tab to configure the hub.", true)
+local overview = Tabs.Home:AddRightGroupbox("Modules", "scroll-text")
+overview:AddLabel("VISUALS - player boxes, names, health, distance, and glow.", true)
+overview:AddDivider()
+overview:AddLabel("WORLD - generator markers, exit gate markers, fullbright, and killer alert.", true)
+overview:AddDivider()
+overview:AddLabel("MOVEMENT - stamina, anti stun, noclip, and speed boost.", true)
+
+local function addConfigToggle(group, key, text, afterChange)
+	return group:AddToggle("Ronik" .. key, {
+		Text = text,
+		Default = CFG[key],
+		Callback = function(value)
+			CFG[key] = value
+			if afterChange then
+				afterChange(value)
+			end
+		end,
+	})
+end
+
+local espGroup = Tabs.Visuals:AddLeftGroupbox("ESP", "eye")
+local espDetails = Tabs.Visuals:AddRightGroupbox("Details", "sliders")
+addConfigToggle(espGroup, "ESP", "Enable ESP")
+espGroup:AddDivider()
+addConfigToggle(espGroup, "Box", "Player boxes")
+addConfigToggle(espGroup, "Glow", "Glow fill")
+addConfigToggle(espDetails, "Names", "Player names")
+addConfigToggle(espDetails, "Health", "Health bars")
+addConfigToggle(espDetails, "Distance", "Distance text")
+local distanceSlider
+distanceSlider = espDetails:AddSlider("RonikMaxDistance", {
+	Text = "Max distance",
+	Default = CFG.MaxDistance,
+	Min = 200,
+	Max = 2000,
+	Rounding = 0,
+	Suffix = " studs",
+	Callback = function(value)
+		-- Preserve the original control's 50-stud increments.
+		local snapped = math.clamp(math.floor((value - 200) / 50 + 0.5) * 50 + 200, 200, 2000)
+		CFG.MaxDistance = snapped
+		if distanceSlider and value ~= snapped then
+			distanceSlider:SetValue(snapped)
+		end
+	end,
+})
+espDetails:AddLabel("Killer tint: 255, 84, 84", true)
+espDetails:AddLabel("Survivor tint: 255, 255, 255", true)
+
+local markers = Tabs.World:AddLeftGroupbox("World markers", "map-pin")
+local environment = Tabs.World:AddRightGroupbox("Environment", "sun")
+addConfigToggle(markers, "GenMarkers", "Generator markers")
+addConfigToggle(markers, "GenDone", "Show finished generators")
+addConfigToggle(markers, "GateMarkers", "Exit gate markers")
+addConfigToggle(environment, "Fullbright", "Fullbright", function(value)
+	pcall(setFullbright, value)
+end)
+addConfigToggle(environment, "KillerAlert", "Close killer alert")
+environment:AddLabel("Alert range: " .. tostring(CFG.AlertRange) .. " studs", true)
+
+local movement = Tabs.Movement:AddLeftGroupbox("Movement", "wind")
+local movementDetails = Tabs.Movement:AddRightGroupbox("Details", "sliders")
+addConfigToggle(movement, "InfStamina", "Infinite stamina")
+addConfigToggle(movement, "AntiStun", "Anti stun (no ragdoll)")
+addConfigToggle(movement, "NoClip", "No clip", function(value)
+	if not value then
+		setNoClip(false)
+	end
+end)
+addConfigToggle(movement, "SpeedBoost", "Speed boost", function(value)
+	local rig = getOwnRig()
+	if not value and rig then
+		restoreSpeed(rig)
+	end
+end)
+movementDetails:AddLabel("Speed multiplier: " .. tostring(CFG.SpeedMul) .. "x", true)
+movementDetails:AddLabel("Stamina sync: Heartbeat", true)
+movementDetails:AddLabel("No clip: collision flags only", true)
+
+local credits = Tabs.Credits:AddLeftGroupbox("Credits", "heart")
+credits:AddLabel("Original hub: Ronik3181/ronikhub", true)
+credits:AddDivider()
+credits:AddLabel("UI reference: Nebula Hub by opencode and coolbacon.", true)
+credits:AddDivider()
+credits:AddLabel("Obsidian UI: deividcomsono and contributors.", true)
+
+local menu = Tabs.Settings:AddLeftGroupbox("Menu", "settings")
+menu:AddLabel("Show / hide menu: RightShift", true)
+menu:AddLabel("Unload hub: X", true)
+menu:AddLabel("Move window: drag the title bar", true)
+menu:AddDivider()
+menu:AddButton({
+	Text = "Hide menu",
+	Func = function()
+		uiLibrary:Toggle(false)
+	end,
+})
+menu:AddButton({
+	Text = "Unload script",
+	Func = function()
+		if unload then
+			unload()
+		end
+	end,
+})
+local client = Tabs.Settings:AddRightGroupbox("Client", "activity")
+client:AddLabel("Build: V" .. BUILD, true)
+client:AddLabel("User: " .. LP.Name, true)
+client:AddLabel("Draw mode: " .. (useDrawing and "Drawing" or "Highlight"), true)
+client:AddLabel("Scan rate: RenderStepped", true)
+
+uiLibrary:OnUnload(function()
+	if unload then
+		unload()
+	end
+end)
+connections.hideUi = UIS.InputBegan:Connect(function(input, processed)
+	if processed or UIS:GetFocusedTextBox() then
+		return
+	end
+	-- Obsidian (or the native fallback) owns RightShift to avoid double toggles.
+	if input.KeyCode == Enum.KeyCode.X and unload then
+		unload()
+	end
+end)
+boot("Nebula-style UI ready")
+
+
+--== stamina sync ==--
+connections.stamina = RunService.Heartbeat:Connect(function()
+	local rig = getOwnRig()
+	staminaState.rig = rig
+	if not rig then
+		return
+	end
+
+	if CFG.InfStamina then
+		local ok, maxStamina = pcall(function()
+			return rig:GetAttribute("MaxStamina")
+		end)
+		if ok and type(maxStamina) == "number" then
+			pcall(function()
+				rig:SetAttribute("Stamina", maxStamina)
+			end)
+		end
+	end
+
+	if CFG.AntiStun then
+		pcall(enforceAntiStun, rig)
+	end
+
+	if CFG.SpeedBoost then
+		pcall(boostSpeed, rig)
+	elseif rig:GetAttribute("RonikBoosted") then
+		pcall(restoreSpeed, rig)
+	end
+end)
+
+--== no clip loop (10 hz, collision flags only) ==--
+local noClipTick = 0
+connections.noclip = RunService.Heartbeat:Connect(function()
+	noClipTick = noClipTick + 1
+	if noClipTick % 6 ~= 0 then
+		return
+	end
+	if CFG.NoClip then
+		pcall(setNoClip, true)
+	end
+end)
+
+--== world loop ==--
+local worldErrorLogged = false
+connections.world = RunService.RenderStepped:Connect(function()
+	local camera = workspace.CurrentCamera
+	if not camera then
+		return
+	end
+	local ok, err = pcall(renderWorld, camera)
+	if not ok and not worldErrorLogged then
+		worldErrorLogged = true
+		boot("world error: " .. tostring(err))
+	end
+end)
+
+--== esp loop ==--
+local espErrorLogged = false
+connections.esp = RunService.RenderStepped:Connect(function()
+	if not CFG.ESP then
+		for _, item in pairs(drawPool) do
+			hideEsp(item)
+		end
+		for _, item in pairs(highlightPool) do
+			if item.highlight then item.highlight.Enabled = false end
+			if item.billboard then item.billboard.Enabled = false end
+		end
+		for _, glow in pairs(glowPool) do
+			glow.Enabled = false
+		end
+		return
+	end
+	local ok, err = pcall(renderEsp)
+	if not ok and not espErrorLogged then
+		espErrorLogged = true
+		boot("esp error: " .. tostring(err))
+	end
+end)
+
+--== stamina read hook (same approach as reference nebula hub) ==--
+pcall(function()
+	if type(hookmetamethod) ~= "function" then
+		return
+	end
+	local old
+	old = hookmetamethod(game, "__namecall", function(self, ...)
+		if CFG.InfStamina and self == staminaState.rig then
+			local method = getnamecallmethod and getnamecallmethod()
+			if method == "GetAttribute" then
+				local attribute = ...
+				if attribute == "Stamina" then
+					local maxStamina = old(self, "MaxStamina")
+					if type(maxStamina) == "number" then
+						return maxStamina
+					end
+				end
+			end
+		end
+		return old(self, ...)
+	end)
+	originalNamecall = old
+end)
+
+--== unload ==--
+local unloaded = false
+unload = function()
+	if unloaded then
+		return
+	end
+	unloaded = true
+	for _, connection in pairs(connections) do
+		pcall(function()
+			connection:Disconnect()
+		end)
+	end
+	connections = {}
+
+	CFG.Fullbright = false
+	if savedLighting then
+		pcall(setFullbright, false)
+	end
+
+	CFG.NoClip = false
+	CFG.SpeedBoost = false
+	pcall(setNoClip, false)
+	local ownRig = getOwnRig()
+	if ownRig and ownRig:GetAttribute("RonikBoosted") then
+		pcall(restoreSpeed, ownRig)
+	end
+
+	for gen in pairs(genPool) do
+		dropMarker(genPool, gen)
+	end
+	for gate in pairs(gatePool) do
+		dropMarker(gatePool, gate)
+	end
+	if alertBox then
+		pcall(function()
+			alertBox.Visible = false
+			alertBox:Remove()
+		end)
+		alertBox = nil
+	end
+	if alertLabel then
+		pcall(function()
+			alertLabel.Visible = false
+			alertLabel:Remove()
+		end)
+		alertLabel = nil
+	end
+
+	for _, item in pairs(drawPool) do
+		destroyEsp(item)
+	end
+	drawPool = {}
+
+	for _, item in pairs(highlightPool) do
+		if item.highlight then item.highlight:Destroy() end
+		if item.billboard then item.billboard:Destroy() end
+	end
+	highlightPool = {}
+
+	for _, glow in pairs(glowPool) do
+		if glow.Parent then glow:Destroy() end
+	end
+	glowPool = {}
+
+	if originalNamecall and type(hookmetamethod) == "function" then
+		pcall(function()
+			hookmetamethod(game, "__namecall", originalNamecall)
+		end)
+		originalNamecall = nil
+	end
+
+	if uiLibrary and not uiLibrary.Unloaded then
+		local ok, err = pcall(function()
+			uiLibrary:Unload()
+		end)
+		if not ok then
+			warn("[ronik] UI cleanup failed: " .. tostring(err))
+			if gui then
+				gui:Destroy()
+			end
+		end
+	end
+	gui, window = nil, nil
+	if bootGui then
+		bootGui:Destroy()
+		bootGui, bootLabel = nil, nil
+	end
+
+	if getgenv().RonikHub_Unload == unload then
+		getgenv().RonikHub_Unload = nil
+	end
+
+	if getgenv().MiniHub_Unload == unload then
+		getgenv().MiniHub_Unload = nil
+	end
+end
+
+getgenv().RonikHub_Unload = unload
+getgenv().MiniHub_Unload = unload
+boot("ready - rightshift hides, x unloads")
+
+if bootGui then
+	local holder = bootGui
+	bootGui = nil
+	bootLabel = nil
+	task.delay(2.5, function()
+		pcall(function()
+			holder:Destroy()
+		end)
+	end)
+end
+]====], "@RonikHubNebula"))()
